@@ -75,6 +75,7 @@ def test_packed_bypass_matches_training_lora_and_leaves_base_unchanged(native_ch
         assert patcher.injections == {} and patcher.patches == {}
 
 
+@pytest.mark.parametrize("native_checkpoint", ["int8", "mixed"], indirect=True)
 def test_normalized_training_artifact_roundtrips_through_existing_apply(native_checkpoint, tmp_path):
     from moss_slider_node.job import run_training_job
     from moss_slider_node.training import TrainingConfig
@@ -87,6 +88,12 @@ def test_normalized_training_artifact_roundtrips_through_existing_apply(native_c
                               tmp_path, "normalized", device="cpu", model_config=config)
     manifest = json.loads(result["manifest_path"].read_text(encoding="utf-8"))
     assert manifest["training"]["teacher_normalization"]["mode"] == "neutral_l2"
+    assert result["internal_adapter_count"] == config.num_layers * 4
+    from safetensors.torch import load_file
+
+    state = load_file(result["lora_path"])
+    for index in range(config.num_layers):
+        assert state[f"lora_unet_layers_{index}_proj_o.lora_up.weight"].count_nonzero() > 0
     inference, _ = load_training_model(path, config=config, compute_dtype=torch.float32)
     patcher = wrap_native(inference, config, path)
     before = {name: b.clone() for name, b in inference.named_buffers()}

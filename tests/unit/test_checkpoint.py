@@ -38,6 +38,31 @@ def test_metadata_inspection_validates_packed_blocks(tmp_path):
     assert len(identity["header_sha256"]) == 64
 
 
+@pytest.mark.parametrize("case", ["all_bf16", "stale_scale", "stale_config", "stale_global", "wrong_dtype"])
+def test_invalid_mixed_adapter_weights_are_rejected(tmp_path, case):
+    from safetensors.torch import load_file
+
+    path = tmp_path / "invalid_mixed.safetensors"
+    config = minimal_checkpoint(path)
+    tensors = load_file(path)
+    prefixes = [name.removesuffix(".weight_scale") for name in tensors if name.endswith(".weight_scale")]
+    if case != "all_bf16":
+        prefixes = prefixes[:1]
+    metadata = {}
+    for prefix in prefixes:
+        weight = prefix + ".weight"
+        tensors[weight] = tensors[weight].to(torch.int32 if case == "wrong_dtype" else torch.bfloat16)
+        if case != "stale_scale":
+            del tensors[prefix + ".weight_scale"]
+        if case != "stale_config":
+            del tensors[prefix + ".comfy_quant"]
+        if case == "stale_global":
+            metadata["_quantization_metadata"] = json.dumps({"layers": {prefix: {"format": "int8_tensorwise"}}})
+    variant = tmp_path / "variant.safetensors"
+    save_file(tensors, str(variant), metadata=metadata)
+    assert inspect_checkpoint(variant, config=config)["status"] == "INVALID"
+
+
 @pytest.mark.parametrize("kind,status", [("bad_scale", "INVALID"), ("bad_format", "UNSUPPORTED")])
 def test_invalid_or_unsupported_quantization_is_distinguished(tmp_path, kind, status):
     path = tmp_path / "bad.safetensors"

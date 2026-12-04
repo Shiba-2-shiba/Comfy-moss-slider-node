@@ -41,9 +41,11 @@ INT8の基底モデルを凍結したまま、FP32のLoRAパラメーターだ�
 | 項目 | 対応条件 |
 |---|---|
 | モデル構造 | 42 blockのpacked QKV。各パラメーターの形状が既存のnative MOSS-Image構造と一致すること |
-| LoRA対象の基底重み | `int8_tensorwise`形式のINT8重みで、ConvRotが有効であること |
+| LoRA対象の基底重み | ConvRotが有効な`int8_tensorwise`形式のINT8。対象の一部に未量子化のBF16重みを含む構成にも対応 |
 | ConvRot group size | 256。省略時も256として解釈 |
-| 量子化スケール | 各出力行に対応するFP32スケール。形状は`[out_features, 1]` |
+| 量子化スケール | INT8重みの各出力行に対応するFP32スケール。形状は`[out_features, 1]` |
+
+`Moss-QT-sft-int8.safetensors`は先頭・末尾のブロックがBF16、中間40ブロックがConvRot INT8です。元の精度で基底重みを凍結し、全42ブロックをLoRAの学習対象にします。モデルの変換や追加設定は不要です。
 
 他の量子化方式、異なるモデル構造、BF16モデルの自動INT8化には対応していません。
 
@@ -186,7 +188,7 @@ Load Diffusion Model → Apply A → Apply B → sampler
 | `width` / `height` | 768 / 768 | 学習解像度 |
 | `rollout_steps` | 16 | native shift=5のEuler scheduleによるnoise rollout |
 | `gradient_checkpointing` | true | block単位の再計算で学習時のメモリ使用量を抑制 |
-| `blocks_to_swap` | 0 | 末尾N blockのINT8重み・scaleをCPUに保持し、Linear計算ごとに転送。0〜42 |
+| `blocks_to_swap` | 0 | 末尾N blockのLoRA対象の基底重み（INT8またはBF16）とINT8のscaleをCPUに保持し、Linear計算ごとに転送。0〜42 |
 | `teacher_normalization` | `neutral_l2` | teacher全体のL2ノルムをneutral予測へ合わせる。`none`で無効 |
 
 これらはノードと同梱ワークフローの初期値であり、全モデル・全プロンプトに対する推奨最適値ではありません。`rollout_steps=1`では最大ノイズ時刻だけの学習になります。

@@ -17,15 +17,19 @@ def test_metadata_schema_matches_real_native_model_without_loading_weights(monke
     assert expected_parameter_shapes(config) == {name: tuple(p.shape) for name, p in native.named_parameters()}
 
 
+@pytest.mark.parametrize("native_checkpoint", ["int8", "mixed"], indirect=True)
 def test_streamed_native_moss_matches_dense_reference(native_checkpoint):
     path, config, dense_state = native_checkpoint
     model, info = load_training_model(path, config=config, compute_dtype=torch.float32)
     reference = create_native_model(config, device="cpu", dtype=torch.float32)
     reference.load_state_dict(dense_state)
-    assert info["quantized_linears"] == 8
+    mixed = config.num_layers == 3
+    assert info["quantized_linears"] == (4 if mixed else 8)
     assert not any(p.requires_grad for p in model.parameters())
     assert not any(t.device.type == "meta" for t in (*model.parameters(), *model.buffers()))
-    assert model.layers[0].proj["qkv"].weight.dtype == torch.int8
+    for index, block in enumerate(model.layers):
+        dtype = torch.bfloat16 if mixed and index in (0, 2) else torch.int8
+        assert all(linear.weight.dtype == dtype for linear in block.proj.values())
     x, context = torch.randn(1, 128, 1, 2), torch.randn(1, 3, 4096)
     sigma = torch.tensor([0.4])
     with training_context(reference):

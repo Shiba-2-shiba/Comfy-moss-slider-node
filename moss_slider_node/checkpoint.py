@@ -16,7 +16,6 @@ from torch import nn
 _DTYPE_BYTES = {"BOOL": 1, "U8": 1, "I8": 1, "I16": 2, "U16": 2, "F16": 2, "BF16": 2,
                 "I32": 4, "U32": 4, "F32": 4, "I64": 8, "U64": 8, "F64": 8,
                 "F8_E4M3": 1, "F8_E5M2": 1}
-_TARGETS = ("qkv", "o", "ffn_up_gate", "ffn_down")
 
 
 @dataclass(frozen=True)
@@ -200,10 +199,10 @@ def inspect_checkpoint(path, *, config=None):
             if len(shape) != 2:
                 raise ValueError(f"Quantization metadata target is not a known Linear: {name}")
         quantized_weights = {name for name in expected if name in keys and header[keys[name]]["dtype"] == "I8"}
-        required_weights = {f"layers.{i}.proj.{name}.weight"
-                            for i in range(config.num_layers) for name in _TARGETS}
-        if not required_weights <= quantized_weights:
-            raise ValueError("All packed MOSS adapter targets must use INT8 weights")
+        adapter_weights = {f"layers.{i}.proj.{name}.weight"
+                           for i in range(config.num_layers) for name in config.linear_shapes()}
+        if adapter_weights.isdisjoint(quantized_weights):
+            raise ValueError("At least one packed MOSS adapter target must use ConvRot INT8 weights")
         if any(not name.endswith(".weight") or len(expected[name]) != 2 for name in quantized_weights):
             raise ValueError("INT8 is supported only for known Linear weights")
         permitted = set(expected) | {"rope.bands"}
@@ -216,7 +215,7 @@ def inspect_checkpoint(path, *, config=None):
             raise ValueError(f"MOSS schema keys mismatch: missing={sorted(missing)[:5]}, unexpected={sorted(extra)[:5]}")
         for name, shape in expected.items():
             item = header[keys[name]]
-            dtypes = {"I8"} if name in quantized_weights else {"F32", "F16", "BF16"}
+            dtypes = {"I8", "BF16"} if name in adapter_weights else {"F32", "F16", "BF16", "I8"}
             if item["shape"] != list(shape) or item["dtype"] not in dtypes:
                 raise ValueError(f"MOSS parameter shape/dtype mismatch: {name}")
         if "rope.bands" in keys:
@@ -328,11 +327,16 @@ def load_training_model(path, *, device="cpu", compute_dtype=torch.bfloat16, blo
                 progress(index, len(expected), f"Loading {name}")
             module_name = name.removesuffix(".weight")
             value = source.get_tensor(keys[name])
-            if module_name in quantized:
-                scale = source.get_tensor(keys[module_name + ".weight_scale"])
-                block = re.fullmatch(r"layers\.(\d+)\.proj\.\w+", module_name)
+            block = re.fullmatch(r"layers\.(\d+)\.proj\.\w+\.weight", name)
+            if module_name not in quantized and not torch.isfinite(value).all():
+                raise ValueError(f"Non-finite MOSS parameter: {name}")
+            if module_name in quantized or block:
                 staged = block is not None and int(block.group(1)) >= config.num_layers - blocks_to_swap
                 storage_device = torch.device("cpu") if staged else destination
+                scale, group_size = None, 0
+                if module_name in quantized:
+                    scale = source.get_tensor(keys[module_name + ".weight_scale"]).to(storage_device)
+                    group_size = info["quantization_metadata"][module_name]["convrot_groupsize"]
                 bias_name = module_name + ".bias"
                 bias = source.get_tensor(keys[bias_name]) if bias_name in expected else None
                 if bias is not None:
@@ -340,12 +344,9 @@ def load_training_model(path, *, device="cpu", compute_dtype=torch.bfloat16, blo
                         raise ValueError(f"Non-finite MOSS parameter: {bias_name}")
                     bias = bias.to(storage_device)
                     used.add(bias_name)
-                layer = FrozenLinear(value.to(storage_device), bias=bias, scale=scale.to(storage_device),
-                                     group_size=info["quantization_metadata"][module_name]["convrot_groupsize"])
+                layer = FrozenLinear(value.to(storage_device), bias=bias, scale=scale, group_size=group_size)
                 _replace(model, module_name, layer)
             else:
-                if not torch.isfinite(value).all():
-                    raise ValueError(f"Non-finite MOSS parameter: {name}")
                 dtype = torch.float32 if value.dtype == torch.float32 else compute_dtype
                 _replace(model, name, nn.Parameter(value.to(device=destination, dtype=dtype), requires_grad=False))
             used.add(name)
